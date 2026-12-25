@@ -1,0 +1,16 @@
+# Security checklist
+- [ ] Every route has authentication, permission and tenant tests
+- [ ] anon and authenticated have no table grants; Data API does not expose `public`
+- [ ] Service key and signing secrets only in server environments
+- [ ] API keys and tokens stored as hashes and never logged
+- [ ] `/verify/{token}` redacted in logs; rate limit active
+- [ ] Buckets private; signed URLs at most 5 minutes
+- [ ] Uploads: type verified from content, size capped, spreadsheet row cap
+- [ ] Renderer blocks network; templates autoescape
+- [ ] Webhooks refuse private addresses and redirects
+- [ ] CORS lists exact origins
+- [ ] Idempotency on all issuing routes
+- [ ] Audit log for revoke, keys, members
+- [ ] Dependency and secret scanning in CI
+- [ ] Backups tested by restore
+- [ ] Privacy notice, retention and deletion process agreed (D10)
