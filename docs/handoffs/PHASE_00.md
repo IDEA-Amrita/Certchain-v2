@@ -33,8 +33,13 @@ The database test needs a temporary `spike_test` role. The sign-in test needs a 
 - Windows blocked `uvicorn.exe`; `python -m uvicorn` works.
 - pnpm 9 failed on the workspace file; pnpm 10 works.
 
-## Left
-- Confirm the project runs on Junior 1's laptop.
+## Junior 1 — Local Verification
+
+- Verified the latest dev branch on Windows 11.
+- Started Supabase and applied database migrations.
+- Verified the backend health check at `/healthz`.
+- Verified the frontend at `localhost:3000`.
+- No blocking issues encountered.
 
 ## Decisions
 The decision log (`docs/plan/04_MASTER_EXECUTION_PLAN/MASTER_TASK_TRACKER.md`) is still waiting for senior review.
