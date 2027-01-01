@@ -35,6 +35,37 @@ select pg_temp.must_fail('select * from public.certificates');
 select pg_temp.must_fail('select * from app.verify_certificate(''\x00'')');
 reset role;
 
+-- anon and authenticated must not be able to read any public table
+set local role authenticated;
+do $$
+declare r record;
+begin
+  for r in select tablename from pg_tables where schemaname = 'public' order by tablename loop
+    begin
+      execute format('select * from public.%I', r.tablename);
+      raise exception 'FAILED: authenticated can read public.%', r.tablename;
+    exception when insufficient_privilege then
+      raise notice 'ok - authenticated cannot read public.%', r.tablename;
+    end;
+  end loop;
+end $$;
+reset role;
+
+set local role anon;
+do $$
+declare r record;
+begin
+  for r in select tablename from pg_tables where schemaname = 'public' order by tablename loop
+    begin
+      execute format('select * from public.%I', r.tablename);
+      raise exception 'FAILED: anon can read public.%', r.tablename;
+    exception when insufficient_privilege then
+      raise notice 'ok - anon cannot read public.%', r.tablename;
+    end;
+  end loop;
+end $$;
+reset role;
+
 -- certificate lifecycle and verification
 select set_config('app.org_id', (select v::text from ids where k='A'), true);
 insert into public.templates(id,org_id,name) values ('20000000-0000-0000-0000-00000000000a',(select v from ids where k='A'),'T');
@@ -56,6 +87,62 @@ update public.certificates set status='revoked', revoked_at=now();
 select pg_temp.ok((select status from app.verify_certificate('\x01')) = 'revoked', 'revoked shows as revoked');
 select pg_temp.must_fail('delete from public.memberships where role = ''owner''');
 
+-- cross-tenant composite foreign keys and direct tenant tables
+set local role app_api;
+select set_config('app.org_id', (select v::text from ids where k='B'), true);
+select pg_temp.must_fail(format(
+  'insert into public.participants(org_id,batch_id,external_id,name) values (%L,''40000000-0000-0000-0000-00000000000a'',''cross'',''Cross'')',
+  (select v from ids where k='B')));
+reset role;
+
+insert into public.invitations(id,org_id,email,role,token_hash)
+  values ('70000000-0000-0000-0000-00000000000a',(select v from ids where k='A'),'invite@t.test','viewer','\x11');
+insert into public.api_keys(id,org_id,name,prefix,key_hash,scopes)
+  values ('71000000-0000-0000-0000-00000000000a',(select v from ids where k='A'),'Key A','cc_','\x12','{"certificates:read"}');
+insert into public.audit_logs(org_id,actor,action,entity,entity_id)
+  values ((select v from ids where k='A'),'system','test','certificate','60000000-0000-0000-0000-00000000000a');
+insert into public.usage_records(org_id,metric,ref_id)
+  values ((select v from ids where k='A'),'certificate','60000000-0000-0000-0000-00000000000a');
+insert into public.idempotency_keys(org_id,key,route,request_hash)
+  values ((select v from ids where k='A'),'idem-key-a','POST /test','\x13');
+
+set local role app_api;
+select set_config('app.org_id', (select v::text from ids where k='B'), true);
+select pg_temp.ok((select count(*) from public.invitations) = 0, 'org B cannot read org A invitations');
+select pg_temp.ok((select count(*) from public.api_keys) = 0, 'org B cannot read org A api keys');
+select pg_temp.ok((select count(*) from public.audit_logs) = 0, 'org B cannot read org A audit logs');
+select pg_temp.ok((select count(*) from public.usage_records) = 0, 'org B cannot read org A usage records');
+select pg_temp.ok((select count(*) from public.idempotency_keys) = 0, 'org B cannot read org A idempotency keys');
+select pg_temp.must_fail(format(
+  'insert into public.audit_logs(org_id,actor,action,entity) values (%L,''system'',''cross'',''certificate'')',
+  (select v from ids where k='A')));
+with u as (
+  update public.usage_records set quantity = 2
+  where org_id=(select v from ids where k='A') returning 1
+)
+select pg_temp.ok((select count(*) from u)=0, 'org B cannot update org A usage records');
+reset role;
+
+set local role app_api;
+select set_config('app.org_id', (select v::text from ids where k='A'), true);
+select pg_temp.must_fail('update public.audit_logs set action = ''changed''');
+reset role;
+
+-- last owner protection, including one demotion while another owner exists
+set local role app_api;
+select set_config('app.org_id', (select v::text from ids where k='A'), true);
+insert into public.memberships(org_id,user_id,role)
+  values ((select v from ids where k='A'),'00000000-0000-0000-0000-0000000000b1','owner');
+select pg_temp.ok((select count(*) from public.memberships where org_id=(select v from ids where k='A') and role='owner') = 2,
+  'second owner added for demotion test');
+update public.memberships set role='admin'
+  where org_id=(select v from ids where k='A')
+    and user_id='00000000-0000-0000-0000-0000000000b1';
+select pg_temp.must_fail(format(
+  'update public.memberships set role=''viewer'' where org_id=%L and user_id=''00000000-0000-0000-0000-0000000000a1''',
+  (select v from ids where k='A')));
+reset role;
+
 -- job leases: one claim, then reclaim after expiry
 insert into public.jobs(org_id,batch_id,kind,total) values ((select v from ids where k='A'),'40000000-0000-0000-0000-00000000000a','generate',1);
 set local role app_worker;
@@ -65,4 +152,14 @@ reset role;
 update public.jobs set lease_expires_at = now() - interval '1 second';
 set local role app_worker;
 select pg_temp.ok((select count(*) from app.claim_job('w2',60)) = 1, 'expired lease is reclaimed');
+reset role;
+
+update public.jobs set attempts=max_attempts - 1, lease_expires_at=now() - interval '1 second';
+set local role app_worker;
+select pg_temp.ok((select count(*) from app.claim_job('w3',60)) = 1, 'worker reaches max job attempts');
+reset role;
+update public.jobs set lease_expires_at=now() - interval '1 second';
+set local role app_worker;
+select pg_temp.ok((select count(*) from app.claim_job('w4',60)) = 0, 'job with max attempts is not reclaimed');
+select pg_temp.ok((select status::text from public.jobs limit 1) = 'failed', 'job becomes failed after max attempts');
 rollback;
